@@ -13,6 +13,10 @@ subscribes to vendor events, and receives stats messages on a fixed interval
 > plugin logs `obs-websocket not found; stats broadcast disabled` and does
 > nothing else.
 
+> **Enabling/disabling:** the broadcast is on by default. It can be turned off
+> (which also stops the per-frame profiler) via a config file or the
+> `GetStatus` / `SetEnabled` vendor requests — see [`SETTINGS.md`](SETTINGS.md).
+
 ---
 
 ## Connecting (obs-websocket protocol v5)

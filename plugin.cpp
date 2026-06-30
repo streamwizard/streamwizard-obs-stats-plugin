@@ -7,8 +7,10 @@
  *   - "OutputStats"  : instance health (streaming bitrate/drops, recording,
  *                      render/encoding lag, CPU/memory, session/encoder state).
  *
- * There is no UI/dock and no persisted settings — it is always on with sane
- * defaults. See WEBSOCKET.md for the message schema.
+ * There is no UI/dock. Broadcasting is on by default but can be turned off
+ * (which also stops the per-frame source profiler entirely) via a small JSON
+ * config file or live over obs-websocket vendor requests. See WEBSOCKET.md for
+ * the message schema and SETTINGS.md for the configuration options.
  */
 
 #include <obs-module.h>
@@ -38,6 +40,15 @@ static const int BROADCAST_INTERVAL_MS = 1000;
 /* obs-websocket vendor handle; null when obs-websocket is not present. */
 static obs_websocket_vendor vendor = nullptr;
 
+/* Runtime settings (loaded from config.json, overridable via vendor requests).
+ * `stats_enabled` gates all work AND the per-frame source profiler — turning it
+ * off makes the plugin truly inert (and stops the profiler's memory use).
+ * `gpu_profiling` separately gates GPU timing, which is the heavier profiler
+ * path. Both default on. */
+static std::atomic<bool> stats_enabled{true};
+static std::atomic<bool> gpu_profiling{true};
+static std::atomic<bool> profiler_running{false};
+
 /* Ticker thread: never touches OBS directly, only schedules the work onto the
  * OBS UI thread, so joining it is always immediate (no deadlock at shutdown). */
 static std::thread ticker;
@@ -55,6 +66,58 @@ static os_cpu_usage_info_t *cpu_info = nullptr;
 static inline double ns_to_ms(uint64_t ns)
 {
 	return (double)ns / 1000000.0;
+}
+
+/* ===================== Settings / profiler control ===================== */
+
+/* Apply the current enabled/gpu state to the libobs source profiler. Safe to
+ * call from any thread (libobs applies the change on the next frame). Idempotent
+ * — calling repeatedly with the same state is harmless. */
+static void apply_profiler_state()
+{
+	const bool en = stats_enabled.load();
+	source_profiler_enable(en);
+#ifndef __APPLE__
+	source_profiler_gpu_enable(en && gpu_profiling.load());
+#endif
+	profiler_running.store(en);
+}
+
+/* Read config.json from the module's plugin_config dir. Missing file / missing
+ * keys keep the defaults (enabled). */
+static void load_settings()
+{
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *cfg = obs_data_create_from_json_file(path);
+	bfree(path);
+	if (!cfg)
+		return;
+	obs_data_set_default_bool(cfg, "enabled", true);
+	obs_data_set_default_bool(cfg, "gpuProfiling", true);
+	stats_enabled.store(obs_data_get_bool(cfg, "enabled"));
+	gpu_profiling.store(obs_data_get_bool(cfg, "gpuProfiling"));
+	obs_data_release(cfg);
+}
+
+/* Persist the current settings to config.json so they survive a restart. */
+static void save_settings()
+{
+	char *dir = obs_module_config_path("");
+	if (dir) {
+		os_mkdirs(dir);
+		bfree(dir);
+	}
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *cfg = obs_data_create();
+	obs_data_set_bool(cfg, "enabled", stats_enabled.load());
+	obs_data_set_bool(cfg, "gpuProfiling", gpu_profiling.load());
+	obs_data_save_json(cfg, path);
+	obs_data_release(cfg);
+	bfree(path);
 }
 
 /* Stable, locale-independent category key for a source. */
@@ -402,7 +465,7 @@ static void emit_output_stats()
 /* Runs on the OBS UI thread (scheduled via obs_queue_task). */
 static void emit_all_stats(void *)
 {
-	if (running.load() && vendor) {
+	if (running.load() && vendor && stats_enabled.load()) {
 		emit_source_stats();
 		emit_output_stats();
 	}
@@ -419,12 +482,50 @@ static void ticker_loop()
 		}
 		if (!running.load())
 			break;
+		/* When broadcasting is off, don't even wake the UI thread. */
+		if (!stats_enabled.load())
+			continue;
 		/* Skip this tick if the previous job hasn't been drained yet, so
 		 * a busy UI thread can't make jobs pile up. */
 		bool expected = false;
 		if (job_in_flight.compare_exchange_strong(expected, true))
 			obs_queue_task(OBS_TASK_UI, emit_all_stats, nullptr, false);
 	}
+}
+
+/* ===================== Vendor requests (live settings) ===================== */
+
+/* CallVendorRequest "GetStatus" → current settings + version. */
+static void req_get_status(obs_data_t *, obs_data_t *res, void *)
+{
+	obs_data_set_bool(res, "enabled", stats_enabled.load());
+	obs_data_set_bool(res, "gpuProfiling", gpu_profiling.load());
+	obs_data_set_int(res, "intervalMs", BROADCAST_INTERVAL_MS);
+	obs_data_set_string(res, "version", PROJECT_VERSION);
+}
+
+/* CallVendorRequest "SetEnabled" with requestData { enabled?: bool,
+ * gpuProfiling?: bool } → toggle broadcasting / GPU profiling, persist, and
+ * apply to the profiler. Returns the resulting state. */
+static void req_set_enabled(obs_data_t *req, obs_data_t *res, void *)
+{
+	bool changed = false;
+	if (req && obs_data_has_user_value(req, "enabled")) {
+		stats_enabled.store(obs_data_get_bool(req, "enabled"));
+		changed = true;
+	}
+	if (req && obs_data_has_user_value(req, "gpuProfiling")) {
+		gpu_profiling.store(obs_data_get_bool(req, "gpuProfiling"));
+		changed = true;
+	}
+	if (changed) {
+		apply_profiler_state();
+		save_settings();
+		blog(LOG_INFO, LOG_PREFIX "settings changed via websocket: enabled=%d gpuProfiling=%d",
+		     (int)stats_enabled.load(), (int)gpu_profiling.load());
+	}
+	obs_data_set_bool(res, "enabled", stats_enabled.load());
+	obs_data_set_bool(res, "gpuProfiling", gpu_profiling.load());
 }
 
 /* ===================== Module lifecycle ===================== */
@@ -438,17 +539,22 @@ bool obs_module_load(void)
 void obs_module_post_load(void)
 {
 	/* Runs after all modules load, so obs-websocket is available. */
+	load_settings();
+
 	vendor = obs_websocket_register_vendor(VENDOR_NAME);
 	if (!vendor) {
 		blog(LOG_WARNING, LOG_PREFIX "obs-websocket not found; stats broadcast disabled");
 		return;
 	}
-	blog(LOG_INFO, LOG_PREFIX "registered obs-websocket vendor '%s'", VENDOR_NAME);
+	blog(LOG_INFO, LOG_PREFIX "registered obs-websocket vendor '%s' (enabled=%d gpuProfiling=%d)", VENDOR_NAME,
+	     (int)stats_enabled.load(), (int)gpu_profiling.load());
 
-	source_profiler_enable(true);
-#ifndef __APPLE__
-	source_profiler_gpu_enable(true);
-#endif
+	obs_websocket_vendor_register_request(vendor, "GetStatus", req_get_status, nullptr);
+	obs_websocket_vendor_register_request(vendor, "SetEnabled", req_set_enabled, nullptr);
+
+	/* Only spin up the profiler if broadcasting is on; otherwise the plugin
+	 * stays fully inert until enabled via vendor request. */
+	apply_profiler_state();
 	cpu_info = os_cpu_usage_info_start();
 
 	running.store(true);
@@ -465,10 +571,16 @@ void obs_module_unload(void)
 	if (!vendor)
 		return;
 
+	obs_websocket_vendor_unregister_request(vendor, "GetStatus");
+	obs_websocket_vendor_unregister_request(vendor, "SetEnabled");
+
+	if (profiler_running.load()) {
 #ifndef __APPLE__
-	source_profiler_gpu_enable(false);
+		source_profiler_gpu_enable(false);
 #endif
-	source_profiler_enable(false);
+		source_profiler_enable(false);
+		profiler_running.store(false);
+	}
 
 	if (cpu_info) {
 		os_cpu_usage_info_destroy(cpu_info);

@@ -2,8 +2,10 @@
 
 A headless OBS Studio plugin that broadcasts performance and streaming stats over
 the **existing obs-websocket server** as vendor events. It has no UI/dock — it is
-always on with sane defaults — and is built for headless/cloud OBS instances
-feeding a dashboard.
+on by default with sane defaults — and is built for headless/cloud OBS instances
+feeding a dashboard. The broadcast can be turned off (config file or a live
+vendor request), which also stops the per-frame profiler — see
+[`SETTINGS.md`](SETTINGS.md).
 
 It emits two vendor events (vendor name `streamwizard-stats`) on a fixed interval
 (~1 s):
