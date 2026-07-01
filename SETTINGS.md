@@ -6,10 +6,14 @@ the stats broadcast off (or back on) there are two ways: a JSON config file
 the same file, so a live change persists across restarts.
 
 Turning the broadcast **off** does more than stop sending events — it also
-**disables the per-frame source profiler** inside OBS. The profiler is what
-measures per-source CPU/GPU load, and leaving it running continuously is what
-makes OBS's memory creep up over a long session. So "disabled" means the plugin
-is fully inert with zero ongoing cost.
+**disables the per-frame source profiler** inside OBS, so "disabled" means the
+plugin is fully inert with zero ongoing cost.
+
+Note on memory: CPU profiling is cheap and leak-free. The slow memory creep some
+report is OBS's **GPU** timers on the OpenGL/EGL backend (see `gpuProfiling`
+below), which is why that option defaults **off**. With the defaults
+(`enabled: true`, `gpuProfiling: false`) the plugin broadcasts CPU load and all
+output stats with a flat memory profile.
 
 ---
 
@@ -25,17 +29,20 @@ Path (created on first save; you can also drop it in ahead of time):
 
 ```jsonc
 {
-  "enabled": true,        // master switch: broadcast stats + run the profiler
-  "gpuProfiling": true    // also collect GPU render times (heavier path)
+  "enabled": true,         // master switch: broadcast stats + run the profiler
+  "gpuProfiling": false    // also collect GPU render times (Windows/D3D only)
 }
 ```
 
 - **`enabled`** (default `true`) — when `false`, no events are sent and the source
   profiler is left off. The websocket vendor and its requests stay registered, so
   you can still flip it back on remotely.
-- **`gpuProfiling`** (default `true`) — when `false`, only CPU tick/render times
-  are collected (the `*Gpu*` fields read `0`). Use this if you want per-source CPU
-  load without the GPU-timer overhead.
+- **`gpuProfiling`** (default `false`) — GPU render timing. **Leave off on
+  Linux/cloud.** OBS's per-source GPU timers only produce data on the Direct3D
+  (Windows) backend; on OpenGL the results are never read, so the `*Gpu*` fields
+  read `0` regardless — but the continuous `GL_TIMESTAMP` queries leak memory in
+  the driver under headless EGL (~0.5 MB/s). So on Linux it is pure cost for no
+  data. Only enable it on a Windows/D3D OBS, where per-source GPU load is real.
 
 Missing file or missing keys → defaults are used. Edit the file before OBS starts;
 it is read once at module load.

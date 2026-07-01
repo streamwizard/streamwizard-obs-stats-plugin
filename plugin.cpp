@@ -43,10 +43,14 @@ static obs_websocket_vendor vendor = nullptr;
 /* Runtime settings (loaded from config.json, overridable via vendor requests).
  * `stats_enabled` gates all work AND the per-frame source profiler — turning it
  * off makes the plugin truly inert (and stops the profiler's memory use).
- * `gpu_profiling` separately gates GPU timing, which is the heavier profiler
- * path. Both default on. */
+ * `gpu_profiling` separately gates GPU timing. It defaults OFF: OBS's per-source
+ * GPU timers only produce data on the Direct3D backend (on OpenGL the disjoint/
+ * frequency path is a no-op, so results are never read and gpuPercentage is
+ * always 0), yet the continuous GL_TIMESTAMP queries leak memory in the driver
+ * under headless EGL (~0.5 MB/s). So on Linux/cloud it is pure cost for no data.
+ * Enable it only on Windows/D3D where GPU load is real. */
 static std::atomic<bool> stats_enabled{true};
-static std::atomic<bool> gpu_profiling{true};
+static std::atomic<bool> gpu_profiling{false};
 static std::atomic<bool> profiler_running{false};
 
 /* Ticker thread: never touches OBS directly, only schedules the work onto the
@@ -95,7 +99,7 @@ static void load_settings()
 	if (!cfg)
 		return;
 	obs_data_set_default_bool(cfg, "enabled", true);
-	obs_data_set_default_bool(cfg, "gpuProfiling", true);
+	obs_data_set_default_bool(cfg, "gpuProfiling", false);
 	stats_enabled.store(obs_data_get_bool(cfg, "enabled"));
 	gpu_profiling.store(obs_data_get_bool(cfg, "gpuProfiling"));
 	obs_data_release(cfg);
