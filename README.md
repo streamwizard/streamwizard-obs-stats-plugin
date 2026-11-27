@@ -1,5 +1,13 @@
 # StreamWizard OBS Stats
 
+> **Moved (2026-11-27, SWIRL-30).** This plugin's code is now part of the
+> StreamWizard Live OBS plugin (`streamwizard-live`, in the `streamwizard-live`
+> repository, `apps/obs-plugin/src/swirl-stats.c`). It sends the same events
+> and answers the same requests. The docs moved too and were corrected:
+> `apps/obs-plugin/STATS-WEBSOCKET.md` and `STATS-SETTINGS.md` there. This
+> repository is no longer developed; the old plugin stays in the cloud OBS
+> until SWIRL-31 removes it.
+
 A headless OBS Studio plugin that broadcasts performance and streaming stats over
 the **existing obs-websocket server** as vendor events. It has no UI/dock — it is
 on by default with sane defaults — and is built for headless/cloud OBS instances
